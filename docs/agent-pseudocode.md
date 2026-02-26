@@ -551,3 +551,349 @@ User types "fix the bug in auth.ts" in the CLI
 6. **Stateful Agent, functional loop**: The `Agent` class owns mutable state.
    The `agentLoop` function is pure — it takes context in and emits events
    out. This makes the loop testable and the agent inspectable.
+
+---
+
+## 14. Tools vs MCP vs Skills — Three Extension Mechanisms
+
+The agent has three distinct mechanisms for extending its capabilities. They
+differ fundamentally in *who invokes them*, *how they reach the LLM*, and
+*what they can do*.
+
+```
+┌──────────────────────────────────────────────────────────────────────┐
+│                       What the LLM sees                              │
+│                                                                      │
+│  System prompt:                                                      │
+│    - Core tool descriptions (Read, Edit, Bash, Write)                │
+│    - Skill catalog (name + description only, lightweight)            │
+│    - (Extension tool descriptions are NOT in system prompt)          │
+│                                                                      │
+│  Tool list (JSON Schema, passed with every API call):                │
+│    - Core tools: Read, Edit, Bash, Write                             │
+│    - Extension tools: any registered via pi.registerTool()           │
+│    - MCP tools: any registered via an MCP adapter extension          │
+│    - All look identical to the LLM — same schema format              │
+│                                                                      │
+│  Messages:                                                           │
+│    - Skill content appears as a user message (XML block)             │
+│    - Tool results appear as toolResult messages                      │
+└──────────────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## 15. Built-in (Core) Tools
+
+Core tools are compiled into the agent. They implement `AgentTool` directly.
+
+```
+// Defined in packages/coding-agent/src/core/tools/
+
+Core tools: Read, Edit, Write, Bash (coding mode)
+             Read, Grep, Find, Ls   (read-only mode)
+
+interface AgentTool:
+    name: "Read"
+    label: "Read File"
+    description: "Reads a file from disk..."
+    parameters: TypeBox JSON Schema          // e.g., Type.Object({ path: Type.String() })
+    execute(id, params, signal, onUpdate):
+        // Direct function call — runs in the same process
+        return { content: [...], details: { truncated, lineCount, ... } }
+```
+
+**How they reach the LLM:**
+
+```
+// At build time:
+_baseToolRegistry = Map { "read" → ReadTool, "bash" → BashTool, ... }
+
+// When building the system prompt:
+systemPromptToolNames = activeToolNames.filter(name → _baseToolRegistry.has(name))
+//  ↑ Only core tools get descriptions in the system prompt
+
+// When calling the LLM:
+agent.setTools(allActiveTools)  // core + extension + MCP — all in the tool list
+```
+
+Each provider converts the tool list to its native format:
+
+```
+// Anthropic:
+convertTools(tools) → tools.map(t → {
+    name: t.name,
+    description: t.description,
+    input_schema: { type: "object", properties: t.parameters.properties, required: t.parameters.required }
+})
+
+// OpenAI:
+convertResponsesTools(tools) → tools.map(t → {
+    type: "function",
+    name: t.name,
+    description: t.description,
+    parameters: t.parameters    // JSON Schema passed directly
+})
+
+// Google:
+convertTools(tools) → [{ functionDeclarations: tools.map(t → {
+    name: t.name,
+    description: t.description,
+    parameters: t.parameters    // as Google Schema type
+}) }]
+```
+
+**Key point:** The LLM provider converts the *same* `Tool[]` array to
+provider-specific formats. The LLM never knows whether a tool is built-in,
+from an extension, or from MCP — they all arrive as identical JSON Schema
+function definitions.
+
+---
+
+## 16. Extension Tools
+
+Extensions register tools via the `pi.registerTool()` API. These are
+user-defined functions loaded from extension files.
+
+```
+// Extension file: ~/.pi/agent/extensions/my-tool.ts
+export default function(pi) {
+    pi.registerTool({
+        name: "my_database_query",
+        label: "Database Query",
+        description: "Runs a SQL query against the dev database",
+        parameters: Type.Object({
+            query: Type.String({ description: "SQL query to execute" })
+        }),
+        async execute(toolCallId, params, signal, onUpdate, ctx) {
+            const result = await db.query(params.query)
+            return {
+                content: [{ type: "text", text: JSON.stringify(result) }],
+                details: { rowCount: result.length }
+            }
+        }
+    })
+}
+```
+
+**How extension tools differ from core tools:**
+
+```
+// 1. Discovery: loaded from extension directories at startup
+extensions = discoverAndLoadExtensions(
+    globalDir:   ~/.pi/agent/extensions/
+    projectDir:  .pi/extensions/
+    packages:    settings.packages (npm/git)
+)
+
+// 2. Wrapping: extension tools get an ExtensionContext injected
+function wrapRegisteredTool(registered, runner) → AgentTool:
+    return {
+        ...registered.definition,
+        execute(id, params, signal, onUpdate):
+            ctx = runner.createContext()     // provides session state, actions
+            return registered.definition.execute(id, params, signal, onUpdate, ctx)
+    }
+
+// 3. Event interception: ALL tools (core + extension) get wrapped
+function wrapToolWithExtensions(tool, runner) → AgentTool:
+    return {
+        ...tool,
+        execute(id, params, signal, onUpdate):
+            // BEFORE: emit tool_call event — extensions can BLOCK
+            callResult = runner.emitToolCall({ toolName, toolCallId, input })
+            if callResult.block:
+                throw "Blocked by extension: " + callResult.reason
+
+            // EXECUTE the actual tool
+            result = tool.execute(id, params, signal, onUpdate)
+
+            // AFTER: emit tool_result event — extensions can MODIFY result
+            modifiedResult = runner.emitToolResult({ toolName, content, details })
+            return modifiedResult ?? result
+    }
+
+// 4. System prompt: extension tools are NOT mentioned in system prompt
+//    They appear ONLY in the tool list passed with each API call.
+systemPromptToolNames = activeToolNames.filter(name → _baseToolRegistry.has(name))
+//                                                     ↑ only core tools
+```
+
+**Why extension tools aren't in the system prompt:** The system prompt is a
+fixed string rebuilt infrequently. Tool descriptions in the API tool list are
+always visible to the model. Putting extension tools in *both* places would
+waste context tokens. Core tools get system prompt mentions because their
+descriptions include usage guidance beyond what fits in a JSON Schema.
+
+---
+
+## 17. MCP (Model Context Protocol) — Not Built-in, Added via Extensions
+
+pi-mono explicitly does **not** include native MCP support. Instead, MCP
+would be added as an extension that bridges MCP servers to the extension tool
+API.
+
+```
+// Hypothetical MCP adapter extension (e.g., npm:pi-mcp-adapter)
+export default function(pi) {
+
+    // 1. Read MCP server config (from settings or environment)
+    mcpServers = loadMcpConfig()
+
+    // 2. Connect to each MCP server (stdio, SSE, or streamable HTTP)
+    for server in mcpServers:
+        client = new McpClient(server.transport)
+        await client.connect()
+
+        // 3. Discover tools from the MCP server
+        mcpTools = await client.listTools()
+
+        // 4. Register each MCP tool as a regular extension tool
+        for mcpTool in mcpTools:
+            pi.registerTool({
+                name: mcpTool.name,
+                description: mcpTool.description,
+                parameters: mcpTool.inputSchema,    // MCP uses JSON Schema natively
+
+                async execute(toolCallId, params, signal, onUpdate, ctx):
+                    // 5. Forward the call over MCP protocol to the external server
+                    mcpResult = await client.callTool(mcpTool.name, params)
+                    return {
+                        content: mcpResult.content,  // text, images, etc.
+                        details: {}
+                    }
+            })
+}
+```
+
+**What this means architecturally:**
+
+```
+LLM calls "mcp_github_search" with { query: "bug fix" }
+    ↓
+Agent loop dispatches to tool.execute()
+    ↓
+Extension wrapper fires tool_call event (extensions can block)
+    ↓
+MCP adapter's execute() forwards call over stdio/HTTP to MCP server
+    ↓
+MCP server runs the tool, returns result over MCP protocol
+    ↓
+MCP adapter converts result to AgentToolResult
+    ↓
+Extension wrapper fires tool_result event (extensions can modify)
+    ↓
+Result becomes a toolResult message in the conversation
+    ↓
+LLM sees the result on next turn
+```
+
+The LLM cannot tell the difference. A `callTool("mcp_github_search", ...)`
+looks exactly like `callTool("Read", ...)` from the LLM's perspective.
+
+---
+
+## 18. Skills — Injected Documentation, Not Executable
+
+Skills are fundamentally different from tools and MCP. They are **markdown
+files** that get injected as user messages when invoked.
+
+```
+// Skill file: .pi/skills/review-pr/SKILL.md
+---
+name: review-pr
+description: Reviews a PR for common issues
+---
+
+Read the PR diff and check for:
+1. Security vulnerabilities (injection, XSS)
+2. Missing error handling
+3. Breaking API changes
+Provide a summary with severity ratings.
+```
+
+**Invocation flow:**
+
+```
+User types: /skill:review-pr 42
+
+AgentSession._expandSkillCommand("/skill:review-pr 42"):
+    skillName = "review-pr"
+    args = "42"
+    skill = resourceLoader.getSkills().find(name == "review-pr")
+    content = readFile(skill.filePath)
+    body = stripFrontmatter(content)
+
+    // Wrap in XML block with metadata
+    return:
+        <skill name="review-pr" location="/path/to/SKILL.md">
+        References are relative to /path/to/skill-directory.
+
+        Read the PR diff and check for:
+        1. Security vulnerabilities (injection, XSS)
+        2. Missing error handling
+        3. Breaking API changes
+        Provide a summary with severity ratings.
+        </skill>
+
+        42
+
+// This entire string becomes the user message text.
+// The LLM receives it as a regular user message and follows the instructions.
+```
+
+**How skills appear in the system prompt:**
+
+```
+// Only a lightweight catalog — NOT the full skill content
+<available_skills>
+  <skill>
+    <name>review-pr</name>
+    <description>Reviews a PR for common issues</description>
+    <location>/path/to/.pi/skills/review-pr/SKILL.md</location>
+  </skill>
+</available_skills>
+
+// The model can also load a skill by using the Read tool on the skill file.
+// Skills with disable-model-invocation: true are hidden from this catalog.
+```
+
+---
+
+## 19. Summary: How Each Mechanism Reaches the LLM
+
+```
+┌─────────────┬────────────────────┬────────────────────┬──────────────────────┐
+│             │ Core Tools         │ Extension/MCP Tools│ Skills               │
+├─────────────┼────────────────────┼────────────────────┼──────────────────────┤
+│ What it is  │ Built-in function  │ Extension function │ Markdown file        │
+│             │ (TypeScript)       │ (or MCP proxy)     │ (with frontmatter)   │
+├─────────────┼────────────────────┼────────────────────┼──────────────────────┤
+│ In system   │ YES                │ NO                 │ Name + description   │
+│ prompt?     │ (full description) │                    │ only (catalog)       │
+├─────────────┼────────────────────┼────────────────────┼──────────────────────┤
+│ In tool     │ YES                │ YES                │ NO                   │
+│ list?       │ (JSON Schema)      │ (JSON Schema)      │ (not a tool)         │
+├─────────────┼────────────────────┼────────────────────┼──────────────────────┤
+│ Who invokes │ LLM (tool call)    │ LLM (tool call)    │ User (/skill:name)   │
+│             │                    │                    │ or LLM (Read file)   │
+├─────────────┼────────────────────┼────────────────────┼──────────────────────┤
+│ How LLM     │ toolResult message │ toolResult message │ User message         │
+│ sees result │                    │                    │ (XML skill block)    │
+├─────────────┼────────────────────┼────────────────────┼──────────────────────┤
+│ Execution   │ In-process call    │ In-process call    │ N/A — text injection │
+│             │                    │ (may proxy to MCP) │                      │
+├─────────────┼────────────────────┼────────────────────┼──────────────────────┤
+│ Extension   │ YES (wrapped)      │ YES (wrapped)      │ NO                   │
+│ events?     │ tool_call/result   │ tool_call/result   │                      │
+├─────────────┼────────────────────┼────────────────────┼──────────────────────┤
+│ Can be      │ YES (via extension │ YES (tool_call     │ NO                   │
+│ blocked?    │ tool_call handler) │ handler)           │                      │
+└─────────────┴────────────────────┴────────────────────┴──────────────────────┘
+```
+
+**The key insight:** From the LLM's perspective, core tools and extension/MCP
+tools are *indistinguishable* — they all appear as function definitions with
+JSON Schema parameters. The difference is entirely in the host-side plumbing:
+where the tool code lives, how it's discovered, and whether the call crosses
+a process boundary (MCP) or stays in-process (core/extension).
